@@ -1,8 +1,8 @@
-# GridProgressivoDuplo (MQL5 / MetaTrader 5)
+# GridProgressivoDuplo v2 (MQL5 / MetaTrader 5)
 
-EA de grid bidirecional: um grid **acima** do preço e outro **abaixo**, cada um com
-níveis alternando venda/compra, lote e espaçamento crescentes, TP por ordem e
-TP/SL por cesta.
+EA de grid bidirecional que **acompanha o preço** e mantém uma **ordem de cobertura**
+contra o lado exposto. Dois grids, um acima e um abaixo do preço, com níveis
+alternando venda/compra, lote e espaçamento crescentes, TP por ordem e TP/SL por cesta.
 
 ## Instalação
 
@@ -11,12 +11,14 @@ TP/SL por cesta.
 2. Abra no MetaEditor e compile (F7). Precisa compilar sem erros antes de usar.
 3. Teste no Testador de Estratégias **antes** de qualquer conta real.
 4. A conta precisa ser **hedging**. Em conta netting (padrão na B3, por exemplo)
-   compra e venda no mesmo ativo se anulam e o grid alternado não faz sentido.
-   O EA recusa iniciar em netting, a menos que `PermitirContaNetting = true`.
+   compra e venda no mesmo ativo se anulam e nem o grid alternado nem a cobertura
+   funcionam. O EA recusa iniciar em netting, a menos que `PermitirContaNetting = true`.
 
-## Como o grid é montado
+## Como funciona
 
-Âncora = preço médio (bid+ask)/2 no momento da montagem.
+### Grid
+
+Cada lado tem sua própria âncora. Nível `n` fica a `distância_n` pontos da âncora.
 
 | Lado   | Direção do nível | Tipo de ordem pendente |
 |--------|------------------|------------------------|
@@ -33,6 +35,7 @@ Progressões, nível a nível:
 ```
 espaçamento_k = espaçamento_(k-1) × EspacMultiplicador + EspacIncremento
 lote_k        = lote_(k-1)        × LoteMultiplicador  + LoteIncremento
+distância_n   = espaçamento_1 + ... + espaçamento_n
 ```
 
 Com os valores padrão (espaçamento 200, incremento 50, lote 0.01, incremento 0.01):
@@ -45,54 +48,92 @@ Com os valores padrão (espaçamento 200, incremento 50, lote 0.01, incremento 0
 | 4     | 1100 pts            | 0.04 |
 | 5     | 1500 pts            | 0.05 |
 
-O plano completo (distância e lote de cada nível e lote total do lado) sai no log
-"Experts" quando o EA inicia. Confira antes de ligar.
+### Acompanhamento do preço
+
+A âncora de cima **só desce** e a âncora de baixo **só sobe**, sempre em direção ao
+preço, em passos de `PassoAcompanhamento` pontos. Resultado: o nível 1 de cada lado
+nunca fica a mais de `Espacamento` pontos do preço. Quando o preço sobe, o grid de
+baixo sobe junto e o de cima fica parado esperando ser atingido. Quando cai, o
+contrário. As pendentes são movidas com modificação de ordem, não apagadas.
+
+Por que não acompanhar nos dois sentidos: se as pendentes fugissem do preço, nunca
+seriam atingidas.
+
+Um nível cuja posição fechou no TP é reposto (`RearmarNiveis`), desde que o preço
+atual ainda permita aquele tipo de pendente naquele lugar.
+
+### Cobertura do lado perdedor
+
+Enquanto houver posição aberta, existe **uma** ordem stop de cobertura:
+
+- Lado perdedor = direção com **mais lotes abertos**. É o lado que perde se o preço
+  andar contra. Em empate, a direção com menor P/L.
+- Cobertura = stop na direção oposta, além do preço: Buy Stop acima se o lado
+  perdedor é venda, Sell Stop abaixo se é compra.
+- Lote da cobertura = `lotesPerdedor × CoberturaMultiplicador + CoberturaIncremento − lotesDoLadoDaCobertura`.
+  Assim, quando ela dispara, o lado da cobertura passa a ter mais lotes que o perdedor.
+- Distância = espaçamento do nível `k` do lado onde ela fica, onde `k` é o número da
+  cobertura na sequência. Com espaçamento progressivo, a zona vai alargando.
+- A cobertura **não** acompanha o preço. Fica onde foi colocada até disparar ou até a
+  exposição mudar (aí o lote é recalculado; o preço é mantido quando possível).
+- Cada cobertura que dispara vira posição com TP próprio e entra na cesta.
+- `CoberturaMaxOrdens` limita a sequência. Depois disso, não há mais cobertura.
+
+Exemplo com os padrões: venda 0.01 abre. Cobertura 1 = Buy Stop 0.02 a 200 pts
+acima. Dispara: compra 0.02 vs venda 0.01, lado exposto agora é compra. Cobertura 2 =
+Sell Stop 0.02 a 250 pts abaixo (lotes venda ficam 0.03 > 0.02). E assim por diante.
+
+`GridDuranteCobertura = false` apaga as pendentes do grid enquanto houver posição
+aberta e deixa só a cobertura trabalhar. O grid volta quando zerar tudo. Leia a seção
+de riscos antes de decidir.
+
+### Cesta
+
+`TP_Cesta` soma o lucro flutuante de todas as posições do EA (grid + coberturas). Ao
+atingir, fecha todas as posições e apaga todas as pendentes. `SL_Cesta` faz o mesmo
+para perda. Comissão não entra na soma.
 
 ## Inputs
 
-**Grid acima / Grid abaixo** (mesmos campos para os dois lados):
+**Grid acima / Grid abaixo**: `MaxOrdens` (0 a 99), `LoteInicial`, `LoteIncremento`,
+`LoteMultiplicador`, `Espacamento`, `EspacIncremento`, `EspacMultiplicador`, `TP`, `SL`
+(pontos, 0 desliga). O espaçamento do lado também é usado pela cobertura daquele lado.
 
-- `MaxOrdens`: quantidade de níveis. No modo duplo cada nível tem 2 ordens.
-- `LoteInicial`, `LoteIncremento`, `LoteMultiplicador`
-- `Espacamento` (pontos), `EspacIncremento` (pontos), `EspacMultiplicador`
-- `TP` e `SL` por ordem, em pontos (0 desliga). Ficam gravados na própria ordem,
-  então o servidor executa mesmo com o terminal fechado.
+**Estrutura**: `ModoGrid`, `PrimeiraOrdem`, `RearmarNiveis`, `ReiniciarAposFecharTudo`.
 
-**Estrutura**
+**Acompanhamento**: `AcompanharPreco`, `PassoAcompanhamento` (pontos).
 
-- `ModoGrid`, `PrimeiraOrdem`
-- `RearmarNiveis`: se true, quando um nível fecha no TP a pendente dele é reposta
-  no mesmo preço, desde que o preço atual permita esse tipo de pendente. Se false,
-  o grid só é remontado quando não sobrar nada.
-- `ReiniciarAposFecharTudo`: se true, depois de zerar tudo (cesta ou todos os TPs)
-  monta um grid novo no preço atual. Se false, o EA para.
+**Cobertura**: `CobrirLadoPerdedor`, `CoberturaMultiplicador` (≥ 1), `CoberturaIncremento`,
+`CoberturaMaxOrdens` (1 a 98), `GridDuranteCobertura`. Para o lote ser de fato maior,
+multiplicador > 1 ou incremento > 0; o EA recusa iniciar se os dois forem neutros.
 
-**Cesta**
+**Cesta**: `TP_Cesta`, `SL_Cesta`, `CestaIncluiSwap`.
 
-- `TP_Cesta`: soma do lucro flutuante das posições abertas (moeda da conta). Ao
-  atingir, fecha todas as posições e apaga todas as pendentes do EA.
-- `SL_Cesta`: mesma lógica para perda (0 desliga). Recomendo ligar.
-- `CestaIncluiSwap`: soma swap no P/L. Comissão não entra na conta.
+**Geral**: `MagicBase` (faixa `MagicBase` até `MagicBase+799`, não use outro EA nessa
+faixa no mesmo ativo), `Desvio`, `PermitirContaNetting`, `Comentario`.
 
-**Geral**
+## Detalhes operacionais
 
-- `MagicBase`: o EA usa a faixa `MagicBase` até `MagicBase+799` para identificar
-  lado, direção e nível de cada ordem. Não use outro EA nessa faixa no mesmo ativo.
-- `Desvio`, `Comentario`, `PermitirContaNetting`.
-
-## Comportamento em detalhes
-
-- A âncora fica salva em variável global do terminal, então o EA retoma o grid
-  existente depois de reiniciar o MT5.
-- Um nível cuja pendente não pode ser colocada (preço já passou dele, ou está dentro
-  do stops level da corretora) é pulado, com aviso no log.
-- `FecharTudo` tenta até 5 vezes. Se a corretora rejeitar, fica no log.
+- Âncoras ficam em variáveis globais do terminal. O EA retoma o grid após reiniciar o MT5.
+- Pendente que não pode ser colocada (preço já passou, ou dentro do stops level) é
+  pulada em silêncio e tentada de novo quando o preço permitir.
+- Volume de pendente não pode ser modificado no MT5. Quando o lote precisa mudar, o EA
+  apaga e recoloca.
+- O plano de níveis sai no log "Experts" ao iniciar. Confira antes de ligar.
 
 ## Riscos (leia)
 
-- É um grid com martingale dos dois lados. Em tendência forte, as ordens
-  contra-tendência (sell limit acima / buy limit abaixo) vão sendo acionadas com
-  lotes cada vez maiores. O lado a favor fecha no TP e sai; o lado contra acumula.
+- **O grid alternado contradiz a cobertura.** Numa alta forte, as vendas dos níveis
+  superiores (Sell Limit) vão disparando e engordando o lado perdedor com lotes
+  crescentes, enquanto a cobertura corre atrás. Se a prioridade é "sempre cobrir o
+  perdedor", use `GridDuranteCobertura = false`, que transforma o EA num hedge de
+  recuperação puro, com o grid só como gatilho de entrada.
+- **Hedge com lote maior não elimina perda, ele a adia.** A cada cobertura você paga
+  spread de novo e a exposição líquida alterna de lado. Num mercado lateral dentro da
+  zona de cobertura, as ordens disparam alternadamente e a perda acumula até
+  `CoberturaMaxOrdens` ou `SL_Cesta`. Esse é o cenário que quebra esse tipo de EA.
 - Sem `SL_Cesta` e sem SL por ordem, a perda potencial é o saldo da conta.
-- Lote máximo da corretora corta a progressão silenciosamente (o EA normaliza).
-- Teste primeiro em backtest com dados de tick reais e em conta demo.
+- Lote máximo da corretora corta a progressão silenciosamente.
+- Backtest em período lateral calmo vai parecer ótimo. Teste em período com tendência
+  forte e em período lateral com volatilidade alta, com ticks reais, e olhe o rebaixamento
+  máximo, não o lucro.
